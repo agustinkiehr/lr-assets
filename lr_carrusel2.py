@@ -629,12 +629,93 @@ def finde(sp):
 
 FORMATS = {'dato': dato, 'explicador': explicador, 'caso': caso, 'retrato': retrato, 'investigacion': investigacion, 'historias': historias, 'chequeo': chequeo, 'panorama': panorama, 'finde': finde}
 
+# ================================================================ PLACA DE VIDEO
+# Una placa con `video` sale como <prefix>_NN_video.mp4 (1080×1350). Texto arriba, video ENTERO en la caja de la foto
+# (sin zoom ni recorte para llenar; el sobrante va con el mismo video desenfocado). Nada cruza hacia ni desde esa placa.
+# Campos: src (archivo o lista, se unen en orden), start, max (seg, def. 60 = tope de Instagram en carrusel),
+# crop [w,h,x,y], credit (leyenda), audio (def. false), color (def. true).
+import subprocess
+MAGENTA = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8' fill='%23FF00FF'/></svg>"
+
+
+def _dur(f):
+    return float(subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f], capture_output=True, text=True).stdout.strip() or 0)
+
+
+def prep_videos(sp, out):
+    """Por cada placa con `video`: arma el clip fuente, saca un fotograma de portada y lo pone como foto de la placa."""
+    S = sp['slides']; vids = {}; vd = f'{out}/.video'; os.makedirs(vd, exist_ok=True)
+    for k, s in enumerate(S):
+        v = s.get('video')
+        if not v: continue
+        if isinstance(v, str): v = {'src': v}
+        srcs = v['src'] if isinstance(v['src'], list) else [v['src']]
+        clip = f'{vd}/clip_{k+1:02d}.mp4'; vf = []
+        if v.get('crop'): w, h, x, y = v['crop']; vf.append(f'crop={w}:{h}:{x}:{y}')
+        if v.get('color') is False: vf.append('hue=s=0')
+        vf.append('scale=trunc(iw/2)*2:trunc(ih/2)*2')
+        inp = []
+        for f in srcs: inp += ['-i', f]
+        n = len(srcs); aud = v.get('audio', False)
+        if n == 1:
+            fc = f"[0:v]{','.join(vf)}[v]"; maps = ['-map', '[v]'] + (['-map', '0:a?'] if aud else [])
+        else:  # unir en orden; se normaliza al tamaño del primero
+            w0 = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', srcs[0]], capture_output=True, text=True).stdout.strip().split(',')
+            parts = ''.join(f"[{i}:v]scale={w0[0]}:{w0[1]}:force_original_aspect_ratio=decrease,pad={w0[0]}:{w0[1]}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}];" for i in range(n))
+            if aud: fc = parts + ''.join(f'[v{i}][{i}:a]' for i in range(n)) + f"concat=n={n}:v=1:a=1[c][a];[c]{','.join(vf)}[v]"; maps = ['-map', '[v]', '-map', '[a]']
+            else: fc = parts + ''.join(f'[v{i}]' for i in range(n)) + f"concat=n={n}:v=1:a=0[c];[c]{','.join(vf)}[v]"; maps = ['-map', '[v]']
+        start = float(v.get('start', 0)); mx = float(v.get('max', 60))
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', *inp, '-filter_complex', fc, *maps, '-ss', str(start), '-t', str(mx),
+                        '-c:v', 'libx264', '-crf', '18', '-preset', 'fast', '-r', '30', *(['-c:a', 'aac', '-b:a', '160k'] if aud else ['-an']), clip], check=True)
+        d = _dur(clip); poster = f'{vd}/poster_{k+1:02d}.jpg'
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-ss', str(min(1.0, d / 2)), '-i', clip, '-frames:v', '1', poster], check=True)
+        if s.get('photo'): print(f'  ⚠ placa {k+1}: tiene video, se ignora su photo')
+        s['photo'] = {'src': poster, 'cruza': False, **({'caption': v['credit']} if v.get('credit') else {})}
+        if k > 0 and S[k - 1].get('photo'):
+            p = S[k - 1]['photo']; S[k - 1]['photo'] = {**(p if isinstance(p, dict) else {'src': p}), 'cruza': False}
+        vids[k] = {'clip': clip, 'poster': os.path.abspath(poster), 'audio': aud, 'dur': d}
+        if d > 60: print(f'  ⚠ placa {k+1}: el video dura {d:.0f} s; Instagram acepta hasta 60 s por video en carrusel')
+    return vids
+
+
+def render_videos(pg, vids, out, pre, n):
+    """Con la tira ya renderizada: pinta de magenta la foto-portada, toma la máscara y monta el video debajo del diseño."""
+    from PIL import Image
+    rects = pg.evaluate("""(posters)=>posters.map(p=>{const i=[...document.images].find(x=>decodeURI(x.src).endsWith(p));
+        if(!i) return null; i.style.filter='none'; i.style.opacity='1'; i.src=arguments[1]; const r=i.getBoundingClientRect();
+        return [r.left,r.top,r.width,r.height]})""".replace('arguments[1]', json.dumps(MAGENTA)), [os.path.basename(v['poster']) for v in vids.values()])
+    pg.evaluate("document.querySelectorAll('.grain').forEach(g=>g.style.display='none')"); pg.wait_for_timeout(300)
+    mfull = f'{out}/.video/mask.png'; pg.screenshot(path=mfull); M = Image.open(mfull).convert('RGB'); A = Image.open(f'{out}/{pre}_tira.png').convert('RGBA')
+    made = {}
+    for (k, v), r in zip(vids.items(), rects):
+        if not r: print(f'  ⚠ placa {k+1}: este formato no muestra foto en esa placa; no se pudo armar el video'); continue
+        x0 = k * W; slideA = A.crop((x0, 0, x0 + W, H)); slideM = M.crop((x0, 0, x0 + W, H))
+        bx, by = max(0, int(r[0]) - x0), max(0, int(r[1])); bw, bh = min(W - bx, int(r[0] + r[2]) - x0 - bx), min(H - by, int(r[3]) - (by - int(r[1])))
+        bw -= bw % 2; bh -= bh % 2
+        px = slideM.load(); top = slideA.copy(); tp = top.load()
+        for yy in range(by, by + bh):
+            for xx in range(bx, bx + bw):
+                cr, cg, cb = px[xx, yy]
+                if cr > 180 and cb > 180 and cg < 110: tp[xx, yy] = (0, 0, 0, 0)
+        base = f'{out}/.video/base_{k+1:02d}.png'; topf = f'{out}/.video/top_{k+1:02d}.png'
+        slideA.convert('RGB').save(base); top.save(topf); o = f'{out}/{pre}_{k+1:02d}_video.mp4'
+        fc = (f"[1:v]split[a][b];[a]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},boxblur=20:2[bg];"
+              f"[b]scale={bw}:{bh}:force_original_aspect_ratio=decrease[fg];[0:v][bg]overlay={bx}:{by}[s1];"
+              f"[s1][fg]overlay={bx}+({bw}-w)/2:{by}+({bh}-h)/2[s2];[s2][2:v]overlay=0:0,format=yuv420p[v]")
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-loop', '1', '-i', base, '-i', v['clip'], '-i', topf, '-filter_complex', fc,
+                        '-map', '[v]', *(['-map', '1:a', '-c:a', 'aac', '-b:a', '128k'] if v['audio'] else []), '-t', str(v['dur']),
+                        '-c:v', 'libx264', '-preset', 'medium', '-crf', '21', '-r', '30', '-movflags', '+faststart', o], check=True)
+        made[k] = o; print(f'  🎬 placa {k+1} → {os.path.basename(o)} ({v["dur"]:.1f} s)')
+    return made
+
+
 
 def build(sp):
     from playwright.sync_api import sync_playwright
     from PIL import Image
     import zipfile
     out = sp.get('out', 'out'); pre = sp.get('prefix', 'LR'); os.makedirs(out + '/.html', exist_ok=True)
+    vids = prep_videos(sp, out) if any(s.get('video') for s in sp['slides']) else {}
     css, body, n = FORMATS[sp['format']](sp)
     page = (f'<!doctype html><html><head><meta charset="utf-8"><style>{css}html,body{{width:{n*W}px}}</style></head><body>'
             f'<div class="strip" style="width:{n*W}px">{body}<div class="grain"></div></div>{FITJS}</body></html>')
@@ -642,12 +723,14 @@ def build(sp):
     with sync_playwright() as p:
         br = p.chromium.launch(); pg = br.new_page(viewport={'width': n * W, 'height': H})
         pg.on('console', lambda m: print('  ⚠', m.text, '— conviene recortar copy') if 'SHRINK' in m.text else None)
-        pg.goto('file://' + f); pg.wait_for_function('window.__done===1'); pg.wait_for_timeout(300); full = f'{out}/{pre}_tira.png'; pg.screenshot(path=full); br.close()
+        pg.goto('file://' + f); pg.wait_for_function('window.__done===1'); pg.wait_for_timeout(300); full = f'{out}/{pre}_tira.png'; pg.screenshot(path=full)
+        made = render_videos(pg, vids, out, pre, n) if vids else {}
+        br.close()
     im = Image.open(full).convert('RGB'); files = []
     for k in range(n):
         o = f'{out}/{pre}_{k+1:02d}.png'; im.crop((k * W, 0, (k + 1) * W, H)).save(o); files.append(o)
     with zipfile.ZipFile(f'{out}/{pre}_carrusel.zip', 'w') as z:
-        for o in files: z.write(o, os.path.basename(o))
+        for k, o in enumerate(files): o = made.get(k, o); z.write(o, os.path.basename(o))
     w = 300; S = Image.new('RGB', (n * (w + 10), H * w // W), (120, 120, 120))
     for c, o in enumerate(files): S.paste(Image.open(o).resize((w, H * w // W)), (c * (w + 10), 0))
     S.save(f'{out}/_preview.png'); print('OK', out, n, 'placas')
